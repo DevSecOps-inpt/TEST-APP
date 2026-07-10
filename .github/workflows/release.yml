@@ -1,0 +1,161 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: Image tag to publish and deploy, for example v1.2.3
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: Run CI before release
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      pull-requests: read
+      security-events: write
+
+  prepare:
+    name: Prepare release
+    needs: ci
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.tag.outputs.image_tag }}
+    steps:
+      - name: Resolve and validate image tag
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_TAG: ${{ inputs.image_tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then
+            image_tag="$DISPATCH_TAG"
+          else
+            image_tag="$REF_NAME"
+          fi
+
+          if ! [[ "$image_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Image tag must be a semantic version such as v1.2.3."
+            exit 1
+          fi
+
+          echo "image_tag=$image_tag" >> "$GITHUB_OUTPUT"
+          echo "Publishing image tag: $image_tag"
+
+  publish:
+    name: Publish - ${{ matrix.service }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: adservice
+            context: src/adservice
+          - service: cartservice
+            context: src/cartservice/src
+          - service: checkoutservice
+            context: src/checkoutservice
+          - service: currencyservice
+            context: src/currencyservice
+          - service: emailservice
+            context: src/emailservice
+          - service: frontend
+            context: src/frontend
+          - service: loadgenerator
+            context: src/loadgenerator
+          - service: paymentservice
+            context: src/paymentservice
+          - service: productcatalogservice
+            context: src/productcatalogservice
+          - service: recommendationservice
+            context: src/recommendationservice
+          - service: shippingservice
+            context: src/shippingservice
+          - service: shoppingassistantservice
+            context: src/shoppingassistantservice
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_RELEASE_ROLE_ARN: ${{ vars.AWS_RELEASE_ROLE_ARN }}
+      ECR_REPOSITORY_PREFIX: ${{ vars.ECR_REPOSITORY_PREFIX }}
+      IMAGE_TAG: ${{ needs.prepare.outputs.image_tag }}
+    steps:
+      - name: Validate release configuration
+        run: |
+          test -n "$AWS_REGION" \
+            || { echo "::error::Repository variable AWS_REGION is required."; exit 1; }
+          test -n "$AWS_RELEASE_ROLE_ARN" \
+            || { echo "::error::Repository variable AWS_RELEASE_ROLE_ARN is required."; exit 1; }
+
+      - name: Check out source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Configure short-lived AWS credentials
+        uses: aws-actions/configure-aws-credentials@517a711dbcd0e402f90c77e7e2f81e849156e31d # v6.2.2
+        with:
+          role-to-assume: ${{ env.AWS_RELEASE_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Log in to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@d539f0932e70871a027e9d5a9d8fc38589180a64 # v2.1.6
+
+      - name: Resolve ECR repository
+        id: repository
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: |
+          repository="${ECR_REPOSITORY_PREFIX}${SERVICE}"
+          aws ecr describe-repositories --repository-names "$repository" >/dev/null \
+            || {
+              echo "::error::ECR repository '$repository' does not exist. Create it in the infrastructure repository first."
+              exit 1
+            }
+          echo "name=$repository" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
+      - name: Build and push immutable image
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: ${{ matrix.context }}
+          push: true
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/${{ steps.repository.outputs.name }}:${{ env.IMAGE_TAG }}
+            ${{ steps.ecr.outputs.registry }}/${{ steps.repository.outputs.name }}:sha-${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+          provenance: mode=max
+          sbom: true
+
+  deploy:
+    name: Deploy release to EKS
+    needs:
+      - prepare
+      - publish
+    uses: ./.github/workflows/deploy.yml
+    with:
+      image_tag: ${{ needs.prepare.outputs.image_tag }}
+    permissions:
+      contents: read
+      id-token: write

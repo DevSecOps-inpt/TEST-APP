@@ -1,0 +1,296 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+  security-events: write
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go_tests:
+    name: Go tests - ${{ matrix.service }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - checkoutservice
+          - frontend
+          - productcatalogservice
+          - shippingservice
+    steps:
+      - name: Check out source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: src/${{ matrix.service }}/go.mod
+          cache-dependency-path: src/${{ matrix.service }}/go.sum
+
+      - name: Run tests
+        working-directory: src/${{ matrix.service }}
+        run: go test -race -count=1 ./...
+
+  java_tests:
+    name: Java tests - adservice
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Java
+        uses: actions/setup-java@0f481fcb613427c0f801b606911222b5b6f3083a # v5.5.0
+        with:
+          distribution: temurin
+          java-version: "24"
+          cache: gradle
+          cache-dependency-path: src/adservice/*.gradle
+
+      - name: Run tests
+        working-directory: src/adservice
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon test
+
+  dotnet_tests:
+    name: .NET tests - cartservice
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Restore dependencies
+        run: dotnet restore src/cartservice/cartservice.sln
+
+      - name: Run tests
+        run: dotnet test src/cartservice/cartservice.sln --configuration Release --no-restore
+
+  node_checks:
+    name: Node checks - ${{ matrix.service }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - currencyservice
+          - paymentservice
+    steps:
+      - name: Check out source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: src/${{ matrix.service }}/package-lock.json
+
+      - name: Install locked dependencies
+        working-directory: src/${{ matrix.service }}
+        run: npm ci --ignore-scripts
+
+      - name: Check JavaScript syntax
+        working-directory: src/${{ matrix.service }}
+        run: |
+          find . -type f -name '*.js' -not -path './node_modules/*' -print0 \
+            | xargs -0 -n1 node --check
+
+  python_checks:
+    name: Python syntax checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.14"
+
+      - name: Compile Python source
+        run: |
+          python -m compileall -q \
+            src/emailservice \
+            src/loadgenerator \
+            src/recommendationservice \
+            src/shoppingassistantservice
+
+  image_builds:
+    name: Container build - ${{ matrix.service }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: adservice
+            context: src/adservice
+          - service: cartservice
+            context: src/cartservice/src
+          - service: checkoutservice
+            context: src/checkoutservice
+          - service: currencyservice
+            context: src/currencyservice
+          - service: emailservice
+            context: src/emailservice
+          - service: frontend
+            context: src/frontend
+          - service: loadgenerator
+            context: src/loadgenerator
+          - service: paymentservice
+            context: src/paymentservice
+          - service: productcatalogservice
+            context: src/productcatalogservice
+          - service: recommendationservice
+            context: src/recommendationservice
+          - service: shippingservice
+            context: src/shippingservice
+          - service: shoppingassistantservice
+            context: src/shoppingassistantservice
+    steps:
+      - name: Check out source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
+      - name: Build image
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: ${{ matrix.context }}
+          push: false
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  dependency_review:
+    name: Dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Review dependency changes
+        uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
+        with:
+          fail-on-severity: high
+          deny-licenses: GPL-3.0, AGPL-3.0
+
+  codeql:
+    name: CodeQL - ${{ matrix.language }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: csharp
+            build_mode: none
+          - language: go
+            build_mode: manual
+          - language: java-kotlin
+            build_mode: none
+          - language: javascript-typescript
+            build_mode: none
+          - language: python
+            build_mode: none
+    steps:
+      - name: Check out source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@99df26d4f13ea111d4ec1a7dddef6063f76b97e9 # v4.37.0
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build_mode }}
+          queries: security-extended
+
+      - name: Set up Go for CodeQL
+        if: matrix.language == 'go'
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: "1.25.8"
+          cache: false
+
+      - name: Build Go modules for CodeQL
+        if: matrix.language == 'go'
+        run: |
+          for module in \
+            src/checkoutservice \
+            src/frontend \
+            src/productcatalogservice \
+            src/shippingservice
+          do
+            (cd "$module" && go test ./...)
+          done
+
+      - name: Analyze
+        uses: github/codeql-action/analyze@99df26d4f13ea111d4ec1a7dddef6063f76b97e9 # v4.37.0
+        with:
+          category: /language:${{ matrix.language }}
+
+  ci_success:
+    name: CI success
+    if: always()
+    runs-on: ubuntu-latest
+    needs:
+      - go_tests
+      - java_tests
+      - dotnet_tests
+      - node_checks
+      - python_checks
+      - image_builds
+      - dependency_review
+      - codeql
+    steps:
+      - name: Require all CI jobs
+        env:
+          GO_RESULT: ${{ needs.go_tests.result }}
+          JAVA_RESULT: ${{ needs.java_tests.result }}
+          DOTNET_RESULT: ${{ needs.dotnet_tests.result }}
+          NODE_RESULT: ${{ needs.node_checks.result }}
+          PYTHON_RESULT: ${{ needs.python_checks.result }}
+          IMAGE_RESULT: ${{ needs.image_builds.result }}
+          DEPENDENCY_RESULT: ${{ needs.dependency_review.result }}
+          CODEQL_RESULT: ${{ needs.codeql.result }}
+        run: |
+          test "$GO_RESULT" = success
+          test "$JAVA_RESULT" = success
+          test "$DOTNET_RESULT" = success
+          test "$NODE_RESULT" = success
+          test "$PYTHON_RESULT" = success
+          test "$IMAGE_RESULT" = success
+          test "$CODEQL_RESULT" = success
+          test "$DEPENDENCY_RESULT" = success \
+            || test "$DEPENDENCY_RESULT" = skipped
