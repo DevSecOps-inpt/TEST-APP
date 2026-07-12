@@ -82,6 +82,6 @@ jobs:
           context: ${{ matrix.context }}
           push: true
           tags: |
-            ${{ env.ECR_REGISTRY }}/${{ matrix.service }}:${{ github.sha }}-${{ github.run_attempt }}
+              ${{ env.ECR_REGISTRY }}/${{ matrix.service }}:0.${{ github.run_number }}.${{ github.run_attempt }}
           cache-from: type=gha,scope=${{ matrix.service }}
           cache-to: type=gha,mode=max,scope=${{ matrix.service }}
