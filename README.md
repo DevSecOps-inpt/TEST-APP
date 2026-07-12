@@ -235,6 +235,8 @@ container, which is named `main`.
 7. Open a pull request and make `CI success` a required status check.
 8. Create a semantic version tag to perform the first release.
 
+NO security checks were added for now
+
 Official references:
 
 - [GitHub OIDC with AWS](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws)
